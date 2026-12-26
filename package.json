@@ -59,6 +59,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
+    "test": "node --test",
     "pack": "npm pack --dry-run",
     "preflight": "node scripts/preflight.mjs",
     "prepublishOnly": "node scripts/preflight.mjs"

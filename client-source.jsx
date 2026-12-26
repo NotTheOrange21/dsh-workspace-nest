@@ -251,6 +251,7 @@ function fmt(template, values) {
 
 /** Relative-time bucket label. */
 function relTime(updatedAt, now) {
+  if (!Number.isFinite(updatedAt) || !Number.isFinite(now)) return ''
   const diff = Math.max(0, now - updatedAt)
   const MIN = 60000
   const HOUR = 3600000
@@ -266,22 +267,37 @@ function relTime(updatedAt, now) {
 /** Absolute calendar time for the hover card. */
 function absoluteTime(createdAt) {
   const d = new Date(createdAt)
+  if (!Number.isFinite(d.getTime())) return ''
   const pad = (value) => String(value).padStart(2, '0')
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
     + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
 }
 
-/** Whether `childPath` sits inside `parentPath`, respecting the separator. */
+/** Normalize separators and strip redundant trailing slashes while preserving root/UNC. */
+function normPath(path) {
+  if (typeof path !== 'string' || path === '') return ''
+  const unified = path.replace(/\\/g, '/')
+  const unc = unified.startsWith('//')
+  const collapsed = (unc ? '//' : '') + unified.replace(/\/+/g, '/').replace(/^\/+/, unc ? '' : '/')
+  if (collapsed === '/' || /^[A-Za-z]:\/$/.test(collapsed)) return collapsed
+  return collapsed.replace(/\/$/, '')
+}
+
+/** Whether `childPath` sits strictly inside `parentPath`, respecting the separator. */
 function isUnder(parentPath, childPath) {
-  const cut = parentPath.length
-  return childPath.length > cut
-    && childPath.slice(0, cut) === parentPath
-    && (childPath[cut] === '/' || childPath[cut] === '\\')
+  const p = normPath(parentPath)
+  const c = normPath(childPath)
+  if (p === '' || c === '' || c.length <= p.length) return false
+  if (p.endsWith('/')) return c.startsWith(p)
+  return c.startsWith(p) && c[p.length] === '/'
 }
 
 /** The path tail below an ancestor, used as a nested workspace's row label. */
 function tailBelow(ancestorPath, childPath) {
-  const rest = childPath.slice(ancestorPath.length).replace(/^[/\\]+/, '')
+  const p = normPath(ancestorPath)
+  const c = normPath(childPath)
+  if (!isUnder(p, c)) return childPath
+  const rest = c.slice(p.endsWith('/') ? p.length : p.length + 1)
   return rest === '' ? childPath : rest
 }
 
@@ -293,19 +309,35 @@ function tailBelow(ancestorPath, childPath) {
  * @returns parent map, children map, and roots, all in Host order.
  */
 function buildForest(items) {
-  const parent = new Map()
+  const unique = []
+  const seenIds = new Set()
+  const normById = new Map()
   for (const item of items) {
+    if (item == null || typeof item.workspaceId !== 'string' || typeof item.path !== 'string') continue
+    if (seenIds.has(item.workspaceId)) continue
+    seenIds.add(item.workspaceId)
+    unique.push(item)
+    normById.set(item.workspaceId, normPath(item.path))
+  }
+  const parent = new Map()
+  for (const item of unique) {
+    const itemNorm = normById.get(item.workspaceId)
     let best
-    for (const candidate of items) {
+    let bestLen = -1
+    for (const candidate of unique) {
       if (candidate.workspaceId === item.workspaceId) continue
-      if (!isUnder(candidate.path, item.path)) continue
-      if (best === undefined || candidate.path.length > best.path.length) best = candidate
+      const candidateNorm = normById.get(candidate.workspaceId)
+      if (!isUnder(candidateNorm, itemNorm)) continue
+      if (candidateNorm.length > bestLen) {
+        best = candidate
+        bestLen = candidateNorm.length
+      }
     }
     parent.set(item.workspaceId, best)
   }
   const childrenOf = new Map()
   const roots = []
-  for (const item of items) {
+  for (const item of unique) {
     const up = parent.get(item.workspaceId)
     if (up === undefined) {
       roots.push(item)
@@ -360,18 +392,27 @@ function createWorkspaceTreeStore() {
 
 /** Reconcile a stored order against the workspace's current session account. */
 function reconcileOrder(sessionIds, stored, byId) {
+  if (byId == null) return []
+  const has = (id) => Object.prototype.hasOwnProperty.call(byId, id) && byId[id] != null
+  const members = new Set(sessionIds)
   const result = []
   const seen = new Set()
-  for (const key of stored === undefined ? [] : stored) {
-    if (!sessionIds.includes(key) || seen.has(key) || byId[key] === undefined) continue
+  for (const key of Array.isArray(stored) ? stored : []) {
+    if (!members.has(key) || seen.has(key) || !has(key)) continue
     result.push(key)
     seen.add(key)
   }
-  const rest = sessionIds.filter((id) => !seen.has(id) && byId[id] !== undefined)
+  const rest = []
+  for (const id of sessionIds) {
+    if (seen.has(id) || !has(id)) continue
+    seen.add(id)
+    rest.push(id)
+  }
   rest.sort((a, b) => {
     const left = byId[a]
     const right = byId[b]
     if (left.updatedAt !== right.updatedAt) return right.updatedAt - left.updatedAt
+    if (a === b) return 0
     return a < b ? -1 : 1
   })
   return result.concat(rest)
@@ -416,10 +457,12 @@ function frontPinned(order, pinnedSessionIds) {
  * @returns the selected Session id, or undefined when the panel shows none.
  */
 function currentSessionId(list) {
-  if (list === undefined) return undefined
-  if (list.current !== undefined) return list.current
-  for (const session of Object.values(list.byId === undefined ? {} : list.byId)) {
-    if (session !== undefined && (session.retainedBy === undefined ? 0 : session.retainedBy.mainView ?? 0) > 0) {
+  if (list == null) return undefined
+  if (list.current !== undefined && list.current !== null) return list.current
+  const byId = list.byId
+  if (byId == null) return undefined
+  for (const session of Object.values(byId)) {
+    if (session != null && (session.retainedBy?.mainView ?? 0) > 0) {
       return session.id
     }
   }
@@ -636,18 +679,25 @@ function WorkspaceTree({
     return () => { window.clearTimeout(timer) }
   }, [notice])
 
-  // Reveal the selected Session's ancestor chain ONCE per workspace. Doing it
-  // on every render would re-open a workspace the operator just collapsed —
-  // deleting the key would only make the next pass add it back, so the row
-  // could never be folded while its own session stayed selected.
+  // Reveal the selected Session's ancestor chain once per selection change.
+  // Doing it on every `expanded` update would immediately re-open an ancestor
+  // the operator just collapsed while its descendant session stayed selected.
   const autoRevealed = useRef(new Set())
+  const lastRevealedFor = useRef(undefined)
   useEffect(() => {
-    if (current === undefined) return
+    if (current === undefined) {
+      lastRevealedFor.current = undefined
+      return
+    }
+    if (lastRevealedFor.current === current) return
     const owner = items.find((item) => item.sessionIds.includes(current))
     if (owner === undefined) return
+    lastRevealedFor.current = current
     const chain = []
+    const visited = new Set()
     let cursor = owner
-    while (cursor !== undefined) {
+    while (cursor !== undefined && !visited.has(cursor.workspaceId)) {
+      visited.add(cursor.workspaceId)
       chain.push(cursor.workspaceId)
       cursor = forest.parent.get(cursor.workspaceId)
     }
@@ -703,7 +753,10 @@ function WorkspaceTree({
     // A blank provisional Session (the selected "New Session" row) keeps the
     // folder's first slot ahead of pinned rows: it is the conversation being
     // created, not history, and the shipped browser orders placeholders first.
-    const blankId = ids.find((id) => sessionList.byId[id] !== undefined && sessionList.byId[id].blank === true)
+    const blankId = ids.find((id) => {
+      const session = sessionList.byId[id]
+      return session !== undefined && session.blank === true && visible(session)
+    })
     const orderedIds = blankId === undefined || ids[0] === blankId
       ? ids
       : [blankId].concat(ids.filter((id) => id !== blankId))
@@ -882,8 +935,10 @@ function WorkspaceTree({
               if (drag === null || drag.workspaceId !== view.workspaceId || dropAt === null) return
               event.preventDefault()
               const index = rows.findIndex((row) => row.id === dropAt.id)
-              const anchor = dropAt.half === 'before' ? dropAt.id : rows[index + 1]?.id
-              if (anchor !== drag.sessionId) moveSession(view.workspaceId, rows, drag.sessionId, anchor)
+              if (index !== -1 && dropAt.id !== drag.sessionId) {
+                const anchor = dropAt.half === 'before' ? dropAt.id : rows[index + 1]?.id
+                if (anchor !== drag.sessionId) moveSession(view.workspaceId, rows, drag.sessionId, anchor)
+              }
               setDrag(null)
               setDropAt(null)
             }}
@@ -1051,7 +1106,8 @@ function WorkspaceTree({
   const submitSub = () => {
     if (subTarget === null || subBusy) return
     const name = subName.trim()
-    if (name === '' || name.includes('/') || name.includes('\\')) {
+    if (name === '' || name === '.' || name === '..'
+      || name.includes('/') || name.includes('\\') || /[\u0000-\u001f]/.test(name)) {
       setSubError(TEXT.subBadName)
       return
     }
@@ -1419,12 +1475,13 @@ export function apply(ctx) {
         return { workspaceId: adopted.workspaceId }
       }
       const body = await response.json().catch(() => null)
-      if (body === null || body.ok !== true) {
+      if (!response.ok || body === null || body.ok !== true
+        || typeof body.workspaceId !== 'string' || body.workspaceId === '') {
         throw new Error(body === null || typeof body.error !== 'string'
           ? '创建子工作区失败（HTTP ' + String(response.status) + '）'
           : body.error)
       }
-      return { workspaceId: String(body.workspaceId) }
+      return { workspaceId: body.workspaceId }
     },
     insertSessionBefore: async (workspaceId, sessionId, beforeSessionId) => {
       await verb('insertSessionBefore')(workspaceId, sessionId, beforeSessionId)
@@ -1434,7 +1491,7 @@ export function apply(ctx) {
       if (result.ok !== true) throw new Error(result.error.message)
       return result.value
     },
-    searchResultLimit: ctx.sessions.searchResultLimit,
+    searchResultLimit: sessions.searchResultLimit,
   })
 
   slots.inject('sidebar.workspaces', () => slots.register(

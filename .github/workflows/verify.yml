@@ -15,3 +15,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: git diff --exit-code client.js
+      - run: node --check index.js
+      - run: node --check client.js
+      - run: npm run preflight
+      - run: npm test
