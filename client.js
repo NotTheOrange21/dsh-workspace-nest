@@ -146,6 +146,7 @@ window.__ModuleLoader__.load({
       return template.replace(/\{(\w+)\}/g, (match, key) => values[key] === void 0 ? match : String(values[key]));
     }
     function relTime(updatedAt, now) {
+      if (!Number.isFinite(updatedAt) || !Number.isFinite(now)) return "";
       const diff = Math.max(0, now - updatedAt);
       const MIN = 6e4;
       const HOUR = 36e5;
@@ -159,31 +160,62 @@ window.__ModuleLoader__.load({
     }
     function absoluteTime(createdAt) {
       const d = new Date(createdAt);
+      if (!Number.isFinite(d.getTime())) return "";
       const pad = (value) => String(value).padStart(2, "0");
       return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
     }
+    function normPath(path) {
+      if (typeof path !== "string" || path === "") return "";
+      const unified = path.replace(/\\/g, "/");
+      const unc = unified.startsWith("//");
+      const collapsed = (unc ? "//" : "") + unified.replace(/\/+/g, "/").replace(/^\/+/, unc ? "" : "/");
+      if (collapsed === "/" || /^[A-Za-z]:\/$/.test(collapsed)) return collapsed;
+      return collapsed.replace(/\/$/, "");
+    }
     function isUnder(parentPath, childPath) {
-      const cut = parentPath.length;
-      return childPath.length > cut && childPath.slice(0, cut) === parentPath && (childPath[cut] === "/" || childPath[cut] === "\\");
+      const p = normPath(parentPath);
+      const c = normPath(childPath);
+      if (p === "" || c === "" || c.length <= p.length) return false;
+      if (p.endsWith("/")) return c.startsWith(p);
+      return c.startsWith(p) && c[p.length] === "/";
     }
     function tailBelow(ancestorPath, childPath) {
-      const rest = childPath.slice(ancestorPath.length).replace(/^[/\\]+/, "");
+      const p = normPath(ancestorPath);
+      const c = normPath(childPath);
+      if (!isUnder(p, c)) return childPath;
+      const rest = c.slice(p.endsWith("/") ? p.length : p.length + 1);
       return rest === "" ? childPath : rest;
     }
     function buildForest(items) {
-      const parent = /* @__PURE__ */ new Map();
+      const unique = [];
+      const seenIds = /* @__PURE__ */ new Set();
+      const normById = /* @__PURE__ */ new Map();
       for (const item of items) {
+        if (item == null || typeof item.workspaceId !== "string" || typeof item.path !== "string") continue;
+        if (seenIds.has(item.workspaceId)) continue;
+        seenIds.add(item.workspaceId);
+        unique.push(item);
+        normById.set(item.workspaceId, normPath(item.path));
+      }
+      const parent = /* @__PURE__ */ new Map();
+      for (const item of unique) {
+        const itemNorm = normById.get(item.workspaceId);
         let best;
-        for (const candidate of items) {
+        let bestLen = -1;
+        for (const candidate of unique) {
           if (candidate.workspaceId === item.workspaceId) continue;
-          if (!isUnder(candidate.path, item.path)) continue;
-          if (best === void 0 || candidate.path.length > best.path.length) best = candidate;
+          const candidateNorm = normById.get(candidate.workspaceId);
+          if (!isUnder(candidateNorm, itemNorm)) continue;
+          if (candidateNorm.length > bestLen) {
+            best = candidate;
+            bestLen = candidateNorm.length;
+          }
         }
         parent.set(item.workspaceId, best);
       }
       const childrenOf = /* @__PURE__ */ new Map();
       const roots = [];
-      for (const item of items) {
+      for (const item of unique) {
         const up = parent.get(item.workspaceId);
         if (up === void 0) {
           roots.push(item);
@@ -226,18 +258,27 @@ window.__ModuleLoader__.load({
       });
     }
     function reconcileOrder(sessionIds, stored, byId) {
+      if (byId == null) return [];
+      const has = (id) => Object.prototype.hasOwnProperty.call(byId, id) && byId[id] != null;
+      const members = new Set(sessionIds);
       const result = [];
       const seen = /* @__PURE__ */ new Set();
-      for (const key of stored === void 0 ? [] : stored) {
-        if (!sessionIds.includes(key) || seen.has(key) || byId[key] === void 0) continue;
+      for (const key of Array.isArray(stored) ? stored : []) {
+        if (!members.has(key) || seen.has(key) || !has(key)) continue;
         result.push(key);
         seen.add(key);
       }
-      const rest = sessionIds.filter((id) => !seen.has(id) && byId[id] !== void 0);
+      const rest = [];
+      for (const id of sessionIds) {
+        if (seen.has(id) || !has(id)) continue;
+        seen.add(id);
+        rest.push(id);
+      }
       rest.sort((a, b) => {
         const left = byId[a];
         const right = byId[b];
         if (left.updatedAt !== right.updatedAt) return right.updatedAt - left.updatedAt;
+        if (a === b) return 0;
         return a < b ? -1 : 1;
       });
       return result.concat(rest);
@@ -256,10 +297,12 @@ window.__ModuleLoader__.load({
       return leading.concat(order.filter((id) => !seen.has(id)));
     }
     function currentSessionId(list) {
-      if (list === void 0) return void 0;
-      if (list.current !== void 0) return list.current;
-      for (const session of Object.values(list.byId === void 0 ? {} : list.byId)) {
-        if (session !== void 0 && (session.retainedBy === void 0 ? 0 : session.retainedBy.mainView ?? 0) > 0) {
+      if (list == null) return void 0;
+      if (list.current !== void 0 && list.current !== null) return list.current;
+      const byId = list.byId;
+      if (byId == null) return void 0;
+      for (const session of Object.values(byId)) {
+        if (session != null && (session.retainedBy?.mainView ?? 0) > 0) {
           return session.id;
         }
       }
@@ -449,13 +492,21 @@ window.__ModuleLoader__.load({
         };
       }, [notice]);
       const autoRevealed = useRef(/* @__PURE__ */ new Set());
+      const lastRevealedFor = useRef(void 0);
       useEffect(() => {
-        if (current === void 0) return;
+        if (current === void 0) {
+          lastRevealedFor.current = void 0;
+          return;
+        }
+        if (lastRevealedFor.current === current) return;
         const owner = items.find((item) => item.sessionIds.includes(current));
         if (owner === void 0) return;
+        lastRevealedFor.current = current;
         const chain = [];
+        const visited = /* @__PURE__ */ new Set();
         let cursor = owner;
-        while (cursor !== void 0) {
+        while (cursor !== void 0 && !visited.has(cursor.workspaceId)) {
+          visited.add(cursor.workspaceId);
           chain.push(cursor.workspaceId);
           cursor = forest.parent.get(cursor.workspaceId);
         }
@@ -497,7 +548,10 @@ window.__ModuleLoader__.load({
           reconcileOrder(view.sessionIds, sessionOrder[view.workspaceId], sessionList.byId),
           pinnedSessionIds
         );
-        const blankId = ids.find((id) => sessionList.byId[id] !== void 0 && sessionList.byId[id].blank === true);
+        const blankId = ids.find((id) => {
+          const session = sessionList.byId[id];
+          return session !== void 0 && session.blank === true && visible(session);
+        });
         const orderedIds = blankId === void 0 || ids[0] === blankId ? ids : [blankId].concat(ids.filter((id) => id !== blankId));
         const rows = [];
         for (const id of orderedIds) {
@@ -684,8 +738,10 @@ window.__ModuleLoader__.load({
                     if (drag === null || drag.workspaceId !== view.workspaceId || dropAt === null) return;
                     event.preventDefault();
                     const index = rows.findIndex((row) => row.id === dropAt.id);
-                    const anchor = dropAt.half === "before" ? dropAt.id : rows[index + 1]?.id;
-                    if (anchor !== drag.sessionId) moveSession(view.workspaceId, rows, drag.sessionId, anchor);
+                    if (index !== -1 && dropAt.id !== drag.sessionId) {
+                      const anchor = dropAt.half === "before" ? dropAt.id : rows[index + 1]?.id;
+                      if (anchor !== drag.sessionId) moveSession(view.workspaceId, rows, drag.sessionId, anchor);
+                    }
                     setDrag(null);
                     setDropAt(null);
                   },
@@ -849,7 +905,7 @@ window.__ModuleLoader__.load({
       const submitSub = () => {
         if (subTarget === null || subBusy) return;
         const name = subName.trim();
-        if (name === "" || name.includes("/") || name.includes("\\")) {
+        if (name === "" || name === "." || name === ".." || name.includes("/") || name.includes("\\") || /[\u0000-\u001f]/.test(name)) {
           setSubError(TEXT.subBadName);
           return;
         }
@@ -1248,10 +1304,10 @@ window.__ModuleLoader__.load({
             return { workspaceId: adopted.workspaceId };
           }
           const body = await response.json().catch(() => null);
-          if (body === null || body.ok !== true) {
+          if (!response.ok || body === null || body.ok !== true || typeof body.workspaceId !== "string" || body.workspaceId === "") {
             throw new Error(body === null || typeof body.error !== "string" ? "\u521B\u5EFA\u5B50\u5DE5\u4F5C\u533A\u5931\u8D25\uFF08HTTP " + String(response.status) + "\uFF09" : body.error);
           }
-          return { workspaceId: String(body.workspaceId) };
+          return { workspaceId: body.workspaceId };
         },
         insertSessionBefore: async (workspaceId, sessionId, beforeSessionId) => {
           await verb("insertSessionBefore")(workspaceId, sessionId, beforeSessionId);
@@ -1261,7 +1317,7 @@ window.__ModuleLoader__.load({
           if (result.ok !== true) throw new Error(result.error.message);
           return result.value;
         },
-        searchResultLimit: ctx.sessions.searchResultLimit
+        searchResultLimit: sessions.searchResultLimit
       });
       slots.inject("sidebar.workspaces", () => slots.register(
         {

@@ -23,7 +23,7 @@
  * The handler owns every guard: the name must be one plain path segment, and
  * the created path must stay inside the parent workspace's own directory.
  */
-import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 
 /** Route prefix owned by this package. */
@@ -44,28 +44,40 @@ function requireSegment(name) {
   const trimmed = typeof name === 'string' ? name.trim() : ''
   if (trimmed === '') throw new Error('子工作区名称不能为空')
   if (trimmed === '.' || trimmed === '..') throw new Error('子工作区名称不能是 "." 或 ".."')
-  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\u0000')) {
-    throw new Error('子工作区名称不能包含路径分隔符')
+  if (trimmed.includes('/') || trimmed.includes('\\') || /[\u0000-\u001f]/.test(trimmed)) {
+    throw new Error('子工作区名称不能包含路径分隔符或控制字符')
   }
   return trimmed
+}
+
+/** Create an Error carrying an HTTP status code. */
+function httpError(status, message) {
+  const error = new Error(message)
+  error.status = status
+  return error
 }
 
 /**
  * Read one JSON request body within a fixed bound.
  * @param req - incoming request.
- * @returns the parsed body, or an empty object for an empty body.
+ * @returns the parsed body object, or an empty object for an empty body.
  */
 async function readJson(req) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
-    size += chunk.length
-    if (size > MAX_BODY_BYTES) throw new Error('request body too large')
-    chunks.push(chunk)
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
+    if (size > MAX_BODY_BYTES) throw httpError(413, 'request body too large')
+    chunks.push(buf)
   }
   const text = Buffer.concat(chunks).toString('utf8')
   if (text.trim() === '') return {}
-  return JSON.parse(text)
+  const parsed = JSON.parse(text)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw httpError(400, '请求体必须是 JSON 对象')
+  }
+  return parsed
 }
 
 /**
@@ -95,6 +107,11 @@ export function apply(ctx) {
     const registry = readyCtx.workspaceRegistry
 
     const handler = async (req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://localhost').pathname
+      if (pathname !== PREFIX + '/create') {
+        sendJson(res, 404, { ok: false, error: 'not found' })
+        return
+      }
       if (req.method !== 'POST') {
         sendJson(res, 405, { ok: false, error: 'use POST' })
         return
@@ -102,26 +119,51 @@ export function apply(ctx) {
       try {
         const body = await readJson(req)
         const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : ''
-        if (workspaceId === '') throw new Error('缺少 workspaceId')
+        if (workspaceId.trim() === '') throw new Error('缺少 workspaceId')
         const name = requireSegment(body.name)
 
         const parent = registry.get(workspaceId)
-        if (parent === undefined) throw new Error('找不到该工作区：' + workspaceId)
+        if (parent == null || typeof parent.path !== 'string' || parent.path === '') {
+          throw new Error('找不到该工作区：' + workspaceId)
+        }
 
-        const target = resolve(join(parent.path, name))
-        // Containment: the created directory must live inside the parent's own
-        // directory, so a forged id/name pair can never write elsewhere.
-        const parentPrefix = parent.path.endsWith(sep) ? parent.path : parent.path + sep
-        if (target !== parent.path && !target.startsWith(parentPrefix)) {
+        const parentDir = resolve(parent.path)
+        const target = resolve(join(parentDir, name))
+        // Containment: the created directory must live strictly inside the
+        // parent's own directory, so a forged id/name pair can never write elsewhere.
+        const parentPrefix = parentDir.endsWith(sep) ? parentDir : parentDir + sep
+        if (!target.startsWith(parentPrefix)) {
           throw new Error('目标路径超出父工作区目录')
         }
 
-        const known = await stat(target).then(info => info, () => undefined)
-        if (known !== undefined && !known.isDirectory()) {
-          throw new Error('同名文件已存在，无法创建目录：' + target)
+        const parentInfo = await stat(parentDir).then(info => info, () => undefined)
+        if (parentInfo === undefined || !parentInfo.isDirectory()) {
+          throw new Error('父工作区目录不存在：' + parentDir)
         }
+        const parentReal = await realpath(parentDir)
+        const parentRealPrefix = parentReal.endsWith(sep) ? parentReal : parentReal + sep
+
+        const known = await lstat(target).then(info => info, (error) => {
+          if (error && error.code === 'ENOENT') return undefined
+          throw error
+        })
+        if (known !== undefined) {
+          if (known.isSymbolicLink()) {
+            throw new Error('目标路径不能是符号链接：' + target)
+          }
+          if (!known.isDirectory()) {
+            throw new Error('同名文件已存在，无法创建目录：' + target)
+          }
+        } else {
+          await mkdir(target)
+        }
+
+        const targetReal = await realpath(target)
+        if (!targetReal.startsWith(parentRealPrefix)) {
+          throw new Error('目标路径超出父工作区目录')
+        }
+
         if (known === undefined) {
-          await mkdir(target, { recursive: true })
           // An empty directory is invisible to some tooling (and to git); the
           // marker keeps the created folder legible without carrying any state.
           await writeFile(join(target, MARKER), '', { flag: 'a' })
@@ -135,7 +177,8 @@ export function apply(ctx) {
           created: known === undefined,
         })
       } catch (error) {
-        sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        const status = error && typeof error.status === 'number' ? error.status : 400
+        sendJson(res, status, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
     }
 

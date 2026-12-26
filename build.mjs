@@ -145,10 +145,10 @@ function scopeStyleSheet(styleSheet) {
 }
 
 /** The stylesheet source as the package ships it (scoped at build time). */
-const styleSheetSource = readFileSync(join(here, 'WorkspaceTree.module.css'), 'utf8')
+const styleSheetSource = readFileSync(join(here, 'WorkspaceTree.module.css'), 'utf8').replace(/\r\n/g, '\n')
 
 const esbuild = loadEsbuild()
-const source = readFileSync(join(here, 'client-source.jsx'), 'utf8')
+const source = readFileSync(join(here, 'client-source.jsx'), 'utf8').replace(/\r\n/g, '\n')
 // An explicit loader: the source is JSX that must not be guessed from an
 // extension, and the factory form is not a module.
 const transformed = esbuild.transformSync(source, {
